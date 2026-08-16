@@ -937,22 +937,22 @@ int main() {
         }                                                                                          \
     } while (false)
 
-    // RUN_TEST(TestSigaction());
-    // RUN_TEST(TestSigactionOldAction());
-    // RUN_TEST(TestRaise());
-    // RUN_TEST(TestPthreadKill());
+    RUN_TEST(TestSigaction());
+    RUN_TEST(TestSigactionOldAction());
+    RUN_TEST(TestRaise());
+    RUN_TEST(TestPthreadKill());
     RUN_TEST(TestSignalMask());
     RUN_TEST(TestSigsuspend());
     RUN_TEST(TestSigwait());
     RUN_TEST(TestSigwaitMultiple());
-    // RUN_TEST(TestAlternateStack());
-    // RUN_TEST(TestNestedSoftwareSignals());
-    // RUN_TEST(TestIgnoredSignal());
-    // RUN_TEST(TestSignalRestore());
-    // RUN_TEST(TestAlternateStack());
+    RUN_TEST(TestAlternateStack());
+    RUN_TEST(TestNestedSoftwareSignals());
+    RUN_TEST(TestIgnoredSignal());
+    RUN_TEST(TestSignalRestore());
+    RUN_TEST(TestAlternateStack());
     RUN_TEST(TestAlternateStackUsage());
+    RUN_TEST(TestHardwareSignal(SIGILL, "SIGILL"));
     // // RUN_TEST(TestHardwareSignal(SIGSEGV, "SIGSEGV"));
-    // RUN_TEST(TestHardwareSignal(SIGILL, "SIGILL"));
 
 #undef RUN_TEST
 
