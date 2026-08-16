@@ -768,7 +768,7 @@ static bool TestAlternateStack() {
     g_handler_count = 0;
     g_last_signal = 0;
 
-    if (!InstallSiginfoHandler(SIGUSR1, SA_SIGINFO | SA_ONSTACK)) {
+    if (!InstallSiginfoHandler(SIGUSR1, POSIX_SA_SIGINFO | POSIX_SA_ONSTACK)) {
         munmap(stack_memory, stack_size);
         return false;
     }
@@ -778,7 +778,7 @@ static bool TestAlternateStack() {
     stack_t current{};
     const bool query_ok = sigaltstack(nullptr, &current) == 0;
 
-    stack.ss_flags = SS_DISABLE;
+    stack.ss_flags = POSIX_SS_DISABLE;
     sigaltstack(&stack, nullptr);
     munmap(stack_memory, stack_size);
 
