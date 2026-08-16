@@ -225,9 +225,15 @@ static void SiginfoHandler(int sig, siginfo_t* info, Ucontext* raw_context) {
     LogCurrentSignalMask("SiginfoHandler mask");
 
     if (sig == SIGILL) {
-        LOG_INFO("SiginfoHandler: advancing RIP from 0x{:016x} to 0x{:016x}",
-                 raw_context->uc_mcontext.mc_rip, raw_context->uc_mcontext.mc_rip + 2);
         raw_context->uc_mcontext.mc_rip += 2;
+    }
+
+    if (sig == SIGSEGV) {
+        raw_context->uc_mcontext.mc_rip += 8;
+    }
+
+    if (sig == SIGFPE) {
+        raw_context->uc_mcontext.mc_rip += 6;
     }
 
     if (g_fault_expected == sig) {
@@ -796,51 +802,17 @@ static bool TestHardwareSignal(int sig, const char* name) {
 
     g_fault_expected = sig;
 
-    if (sigsetjmp(g_fault_jump, 1) == 0) {
-        if (sig == SIGSEGV) {
-            volatile std::uint8_t* ptr = nullptr;
-            *ptr = 0x42;
-        } else if (sig == SIGBUS) {
-            /*
-             * A truncated mmap-backed file reliably generates SIGBUS.
-             */
-            const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-
-            char path[] = "/tmp/signal-test-XXXXXX";
-            const int fd = mkstemp(path);
-
-            if (fd < 0)
-                return false;
-
-            unlink(path);
-
-            if (ftruncate(fd, page_size) != 0) {
-                close(fd);
-                return false;
-            }
-
-            void* memory = mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-
-            if (memory == MAP_FAILED) {
-                close(fd);
-                return false;
-            }
-
-            if (ftruncate(fd, 0) != 0) {
-                munmap(memory, page_size);
-                close(fd);
-                return false;
-            }
-
-            volatile std::uint8_t value = static_cast<volatile std::uint8_t*>(memory)[0];
-
-            (void)value;
-
-            munmap(memory, page_size);
-            close(fd);
-        } else if (sig == SIGILL) {
-            asm volatile("ud2");
-        }
+    if (sig == SIGSEGV) {
+        volatile std::uint8_t* ptr = nullptr;
+        *ptr = 0x42;
+    } else if (sig == SIGFPE) {
+        volatile s32 one = 1;
+        volatile s32 zero = 0;
+        volatile s32* fp = new s32;
+        *fp = one / zero;
+        delete (fp);
+    } else if (sig == SIGILL) {
+        asm volatile("ud2");
     }
 
     const bool recovered = g_fault_expected == 0 && g_handler_count == 1 && g_last_signal == sig;
@@ -952,7 +924,8 @@ int main() {
     RUN_TEST(TestAlternateStack());
     RUN_TEST(TestAlternateStackUsage());
     RUN_TEST(TestHardwareSignal(SIGILL, "SIGILL"));
-    // // RUN_TEST(TestHardwareSignal(SIGSEGV, "SIGSEGV"));
+    RUN_TEST(TestHardwareSignal(SIGSEGV, "SIGSEGV"));
+    RUN_TEST(TestHardwareSignal(SIGFPE, "SIGFPE"));
 
 #undef RUN_TEST
 
