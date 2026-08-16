@@ -12,6 +12,128 @@
 #include <unistd.h>
 
 #include "logging.h"
+#include "types.h"
+
+struct Mcontext {
+    u64 mc_onstack;
+    u64 mc_rdi;
+    u64 mc_rsi;
+    u64 mc_rdx;
+    u64 mc_rcx;
+    u64 mc_r8;
+    u64 mc_r9;
+    u64 mc_rax;
+    u64 mc_rbx;
+    u64 mc_rbp;
+    u64 mc_r10;
+    u64 mc_r11;
+    u64 mc_r12;
+    u64 mc_r13;
+    u64 mc_r14;
+    u64 mc_r15;
+    int mc_trapno;
+    u16 mc_fs;
+    u16 mc_gs;
+    u64 mc_addr;
+    int mc_flags;
+    u16 mc_es;
+    u16 mc_ds;
+    u64 mc_err;
+    u64 mc_rip;
+    u64 mc_cs;
+    u64 mc_rflags;
+    u64 mc_rsp;
+    u64 mc_ss;
+    u64 mc_len;
+    u64 mc_fpformat;
+    u64 mc_ownedfp;
+    u64 mc_lbrfrom;
+    u64 mc_lbrto;
+    u64 mc_aux1;
+    u64 mc_aux2;
+    u64 mc_fpstate[104];
+    u64 mc_fsbase;
+    u64 mc_gsbase;
+    u64 mc_spare[6];
+};
+
+struct ExStack {
+    void* ss_sp;
+    std::size_t ss_size;
+    int ss_flags;
+    int _align;
+};
+
+struct Sigset {
+    u32 bits[4];
+};
+
+union Sigval {
+    /* Members as suggested by Annex C of POSIX 1003.1b. */
+    int sival_int;
+    void* sival_ptr;
+    /* 6.0 compatibility */
+    int sigval_int;
+    void* sigval_ptr;
+};
+
+struct Siginfo {
+    s32 _si_signo; /* signal number */
+    s32 _si_errno; /* errno association */
+    /*
+     * Cause of signal, one of the SI_ macros or signal-specific
+     * values, i.e. one of the FPE_... values for SIGFPE.  This
+     * value is equivalent to the second argument to an old-style
+     * FreeBSD signal handler.
+     */
+    s32 _si_code;           /* signal code */
+    s32 _si_pid;            /* sending process */
+    u32 _si_uid;            /* sender's ruid */
+    s32 _si_status;         /* exit value */
+    void* _si_addr;         /* faulting instruction */
+    union Sigval _si_value; /* signal value */
+    union {
+        struct {
+            s32 _trapno; /* machine specific trap code */
+        } _fault;
+        struct {
+            s32 _timerid;
+            s32 _overrun;
+        } _timer;
+        struct {
+            s32 _mqd;
+        } _mesgq;
+        struct {
+            s64 _band; /* band event for SIGPOLL */
+        } _poll;       /* was this ever used ? */
+        struct {
+            s64 __spare1__;
+            s32 __spare2__[7];
+        } __spare__;
+    } _reason;
+};
+
+constexpr s32 POSIX_SI_NOINFO = 0;
+constexpr s32 POSIX_SI_LWP = 0x10007;
+
+struct Ucontext {
+    struct Sigset uc_sigmask;
+    int field1_0x10[12];
+    Mcontext uc_mcontext;
+    Ucontext* uc_link;
+    ExStack uc_stack;
+    int uc_flags;
+    int __spare[4];
+    int field7_0x4f4[3];
+
+#ifndef _WIN32
+    explicit Ucontext(siginfo_t const* inf, ucontext_t* raw_context);
+    ucontext_t* host_context;
+#else
+    explicit Ucontext(PCONTEXT context);
+#endif
+    void SyncHostFromGuest();
+};
 
 static volatile sig_atomic_t g_handler_count = 0;
 static volatile sig_atomic_t g_last_signal = 0;
@@ -26,16 +148,19 @@ static void PrintResult(const char* name, bool success) {
         LOG_ERROR("[FAIL] {}", name);
 }
 
-static void SiginfoHandler(int sig, siginfo_t* info, void* raw_context) {
+static void SiginfoHandler(int sig, siginfo_t* info, Ucontext* raw_context) {
     ++g_handler_count;
     g_last_signal = sig;
 
     LOG_INFO("handler: signal={} ({}), code={}, addr={}, context={}", sig, strsignal(sig),
-             info ? info->si_code : 0, info ? info->si_addr : nullptr, raw_context);
+             info ? info->si_code : 0, info ? info->si_addr : nullptr, (void*)raw_context);
 
+    if (sig == SIGILL) {
+        raw_context->uc_mcontext.mc_rip += 2;
+    }
     if (g_fault_expected == sig) {
         g_fault_expected = 0;
-        siglongjmp(g_fault_jump, 1);
+        return;
     }
 }
 
@@ -150,7 +275,7 @@ static bool TestAlternateStackUsage() {
 
 static bool InstallSiginfoHandler(int sig, int flags = SA_SIGINFO) {
     struct sigaction action{};
-    action.sa_sigaction = SiginfoHandler;
+    action.sa_sigaction = reinterpret_cast<decltype(action.sa_sigaction)>(SiginfoHandler);
     action.sa_flags = flags;
     sigemptyset(&action.sa_mask);
 
@@ -490,15 +615,7 @@ static bool TestHardwareSignal(int sig, const char* name) {
             munmap(memory, page_size);
             close(fd);
         } else if (sig == SIGILL) {
-#if defined(__x86_64__)
             asm volatile("ud2");
-#else
-            /*
-             * SIGILL generation is architecture-specific.
-             * Fall back to explicitly raising it on other architectures.
-             */
-            raise(SIGILL);
-#endif
         }
     }
 
@@ -611,7 +728,7 @@ int main() {
     RUN_TEST(TestAlternateStack());
     RUN_TEST(TestAlternateStackUsage());
     // RUN_TEST(TestHardwareSignal(SIGSEGV, "SIGSEGV"));
-    // RUN_TEST(TestHardwareSignal(SIGILL, "SIGILL"));
+    RUN_TEST(TestHardwareSignal(SIGILL, "SIGILL"));
 
 #undef RUN_TEST
 
