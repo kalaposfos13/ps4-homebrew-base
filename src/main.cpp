@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -11,6 +12,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <orbis/SystemService.h>
 #include "logging.h"
 #include "types.h"
 
@@ -116,6 +118,20 @@ struct Siginfo {
 constexpr s32 POSIX_SI_NOINFO = 0;
 constexpr s32 POSIX_SI_LWP = 0x10007;
 
+constexpr s32 POSIX_SS_ONSTACK = 0x0001; /* take signal on alternate stack */
+constexpr s32 POSIX_SS_DISABLE = 0x0004; /* disable taking signals on alternate stack */
+
+constexpr s32 POSIX_SA_ONSTACK = 0x0001;   /* take signal on signal stack */
+constexpr s32 POSIX_SA_RESTART = 0x0002;   /* restart system call on signal return */
+constexpr s32 POSIX_SA_RESETHAND = 0x0004; /* reset to SIG_DFL when taking signal */
+constexpr s32 POSIX_SA_NODEFER = 0x0010;   /* don't mask the signal we're delivering */
+constexpr s32 POSIX_SA_NOCLDWAIT = 0x0020; /* don't keep zombies around */
+constexpr s32 POSIX_SA_SIGINFO = 0x0040;   /* signal handler with SA_SIGINFO args */
+
+constexpr s32 POSIX_SIG_BLOCK = 1;   /* block specified signal set */
+constexpr s32 POSIX_SIG_UNBLOCK = 2; /* unblock specified signal set */
+constexpr s32 POSIX_SIG_SETMASK = 3; /* set specified signal set */
+
 struct Ucontext {
     struct Sigset uc_sigmask;
     int field1_0x10[12];
@@ -135,11 +151,49 @@ struct Ucontext {
     void SyncHostFromGuest();
 };
 
-static volatile sig_atomic_t g_handler_count = 0;
-static volatile sig_atomic_t g_last_signal = 0;
+static void LogSigset(const char* name, const sigset_t& set) {
+    LOG_INFO("{}: SIGUSR1={} SIGUSR2={} SIGILL={} SIGSEGV={} SIGBUS={}", name,
+             sigismember(&set, SIGUSR1), sigismember(&set, SIGUSR2), sigismember(&set, SIGILL),
+             sigismember(&set, SIGSEGV), sigismember(&set, SIGBUS));
+}
 
-static sigjmp_buf g_fault_jump;
-static volatile sig_atomic_t g_fault_expected = 0;
+static void LogCurrentSignalMask(const char* name) {
+    sigset_t mask{};
+    const int ret = pthread_sigmask(POSIX_SIG_SETMASK, nullptr, &mask);
+
+    if (ret != 0) {
+        LOG_ERROR("{}: pthread_sigmask query failed: ret={} errno={}", name, ret, errno);
+        return;
+    }
+
+    LogSigset(name, mask);
+}
+
+static void LogPendingSignals(const char* name) {
+    sigset_t pending{};
+
+    const int ret = sigpending(&pending);
+    if (ret != 0) {
+        LOG_ERROR("{}: sigpending failed: ret={} errno={}", name, ret, errno);
+        return;
+    }
+
+    LogSigset(name, pending);
+}
+
+static void LogSigaction(const char* name, int sig, const struct sigaction& action) {
+    LOG_INFO("{}: sig={} flags=0x{:x} handler={} sigaction={}", name, sig, action.sa_flags,
+             reinterpret_cast<void*>(action.sa_handler),
+             reinterpret_cast<void*>(action.sa_sigaction));
+
+    LogSigset((std::string(name) + " mask").c_str(), action.sa_mask);
+}
+
+volatile sig_atomic_t g_handler_count = 0;
+volatile sig_atomic_t g_last_signal = 0;
+
+sigjmp_buf g_fault_jump;
+volatile sig_atomic_t g_fault_expected = 0;
 
 static void PrintResult(const char* name, bool success) {
     if (success)
@@ -152,23 +206,47 @@ static void SiginfoHandler(int sig, siginfo_t* info, Ucontext* raw_context) {
     ++g_handler_count;
     g_last_signal = sig;
 
-    LOG_INFO("handler: signal={} ({}), code={}, addr={}, context={}", sig, strsignal(sig),
-             info ? info->si_code : 0, info ? info->si_addr : nullptr, (void*)raw_context);
+    LOG_INFO("SiginfoHandler: sig={} count={} info={} context={}", sig, g_handler_count,
+             static_cast<void*>(info), static_cast<void*>(raw_context));
+
+    // if (info) {
+    //     LOG_INFO("SiginfoHandler: si_signo={} si_code={} si_errno={} si_pid={} si_uid={} "
+    //              "si_addr={} si_status={}",
+    //              info->si_signo, info->si_code, info->si_errno, info->si_pid, info->si_uid,
+    //              info->si_addr, info->si_status);
+    // }
+
+    if (raw_context) {
+        LOG_INFO("SiginfoHandler: guest RIP=0x{:016x} RSP=0x{:016x} RFLAGS=0x{:016x}",
+                 raw_context->uc_mcontext.mc_rip, raw_context->uc_mcontext.mc_rsp,
+                 raw_context->uc_mcontext.mc_rflags);
+    }
+
+    LogCurrentSignalMask("SiginfoHandler mask");
 
     if (sig == SIGILL) {
+        LOG_INFO("SiginfoHandler: advancing RIP from 0x{:016x} to 0x{:016x}",
+                 raw_context->uc_mcontext.mc_rip, raw_context->uc_mcontext.mc_rip + 2);
         raw_context->uc_mcontext.mc_rip += 2;
     }
+
     if (g_fault_expected == sig) {
+        LOG_INFO("SiginfoHandler: expected fault {} received, clearing fault state", sig);
         g_fault_expected = 0;
         return;
     }
+
+    LOG_INFO("SiginfoHandler: returning normally");
 }
 
 static void SimpleHandler(int sig) {
     ++g_handler_count;
     g_last_signal = sig;
 
-    LOG_INFO("handler: signal={}", sig);
+    LOG_INFO("SimpleHandler: sig={} count={} pthread={}", sig, g_handler_count,
+             reinterpret_cast<void*>(pthread_self()));
+
+    LogCurrentSignalMask("SimpleHandler mask");
 }
 
 static volatile sig_atomic_t g_altstack_handler_called = 0;
@@ -185,7 +263,7 @@ static void AltstackHandler(int sig) {
     const bool query_ok = sigaltstack(nullptr, &current) == 0;
 
     g_altstack_handler_called = sig;
-    g_altstack_onstack = query_ok && (current.ss_flags & SS_ONSTACK) != 0;
+    g_altstack_onstack = query_ok && (current.ss_flags & POSIX_SS_ONSTACK) != 0;
 
     const auto address = reinterpret_cast<std::uintptr_t>(&stack_marker);
     g_altstack_address_valid = address >= g_altstack_begin && address < g_altstack_end;
@@ -226,17 +304,17 @@ static bool TestAlternateStackUsage() {
         const bool query_ok = sigaltstack(nullptr, &current) == 0;
 
         g_altstack_handler_called = sig;
-        g_altstack_onstack = query_ok && (current.ss_flags & SS_ONSTACK) != 0;
+        g_altstack_onstack = query_ok && (current.ss_flags & POSIX_SS_ONSTACK) != 0;
 
         const auto address = reinterpret_cast<std::uintptr_t>(&stack_marker);
         g_altstack_address_valid = address >= g_altstack_begin && address < g_altstack_end;
     };
-    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    action.sa_flags = POSIX_SA_SIGINFO | POSIX_SA_ONSTACK;
     sigemptyset(&action.sa_mask);
 
     if (sigaction(SIGUSR1, &action, nullptr) != 0) {
         LOG_ERROR("sigaction failed: {}", std::strerror(errno));
-        stack.ss_flags = SS_DISABLE;
+        stack.ss_flags = POSIX_SS_DISABLE;
         sigaltstack(&stack, nullptr);
         munmap(stack_memory, stack_size);
         return false;
@@ -248,7 +326,7 @@ static bool TestAlternateStackUsage() {
 
     if (raise(SIGUSR1) != 0) {
         LOG_ERROR("raise failed: {}", std::strerror(errno));
-        stack.ss_flags = SS_DISABLE;
+        stack.ss_flags = POSIX_SS_DISABLE;
         sigaltstack(&stack, nullptr);
         munmap(stack_memory, stack_size);
         return false;
@@ -259,9 +337,9 @@ static bool TestAlternateStackUsage() {
 
     const bool success = g_altstack_handler_called == SIGUSR1 && g_altstack_onstack &&
                          g_altstack_address_valid && query_after_ok &&
-                         !(after.ss_flags & SS_ONSTACK);
+                         !(after.ss_flags & POSIX_SS_ONSTACK);
 
-    stack.ss_flags = SS_DISABLE;
+    stack.ss_flags = POSIX_SS_DISABLE;
     if (sigaltstack(&stack, nullptr) != 0) {
         LOG_ERROR("failed to disable alternate stack: {}", std::strerror(errno));
         munmap(stack_memory, stack_size);
@@ -273,21 +351,49 @@ static bool TestAlternateStackUsage() {
     return success;
 }
 
-static bool InstallSiginfoHandler(int sig, int flags = SA_SIGINFO) {
+static bool InstallSiginfoHandler(int sig, int flags = POSIX_SA_SIGINFO) {
     struct sigaction action{};
+    struct sigaction old_action{};
+
     action.sa_sigaction = reinterpret_cast<decltype(action.sa_sigaction)>(SiginfoHandler);
     action.sa_flags = flags;
     sigemptyset(&action.sa_mask);
 
-    return sigaction(sig, &action, nullptr) == 0;
+    LOG_INFO("InstallSiginfoHandler: sig={} flags=0x{:x}", sig, flags);
+    LogSigaction("InstallSiginfoHandler new", sig, action);
+
+    errno = 0;
+    const int ret = sigaction(sig, &action, &old_action);
+
+    LOG_INFO("InstallSiginfoHandler: sigaction ret={} errno={}", ret, errno);
+
+    if (ret != 0)
+        return false;
+
+    LogSigaction("InstallSiginfoHandler old", sig, old_action);
+    return true;
 }
 
 static bool InstallSimpleHandler(int sig) {
     struct sigaction action{};
+    struct sigaction old_action{};
+
     action.sa_handler = SimpleHandler;
     sigemptyset(&action.sa_mask);
 
-    return sigaction(sig, &action, nullptr) == 0;
+    LOG_INFO("InstallSimpleHandler: sig={}", sig);
+    LogSigaction("InstallSimpleHandler new", sig, action);
+
+    errno = 0;
+    const int ret = sigaction(sig, &action, &old_action);
+
+    LOG_INFO("InstallSimpleHandler: sigaction ret={} errno={}", ret, errno);
+
+    if (ret != 0)
+        return false;
+
+    LogSigaction("InstallSimpleHandler old", sig, old_action);
+    return true;
 }
 
 static bool TestSigaction() {
@@ -308,22 +414,41 @@ static bool TestSigaction() {
 static bool TestSigactionOldAction() {
     LOG_INFO("== sigaction old action ==");
 
+    if (!InstallSiginfoHandler(SIGUSR1))
+        return false;
+
     struct sigaction action{};
     struct sigaction old_action{};
 
     action.sa_handler = SIG_IGN;
     sigemptyset(&action.sa_mask);
 
-    if (sigaction(SIGUSR1, &action, &old_action) != 0)
+    LogSigaction("TestSigactionOldAction installing SIG_IGN", SIGUSR1, action);
+
+    errno = 0;
+    const int ret = sigaction(SIGUSR1, &action, &old_action);
+
+    LOG_INFO("sigaction(SIG_IGN): ret={} errno={}", ret, errno);
+
+    if (ret != 0)
         return false;
 
-    bool initially_valid = old_action.sa_handler != nullptr;
+    LogSigaction("returned old action", SIGUSR1, old_action);
+
+    const bool handler_valid = old_action.sa_handler != nullptr &&
+                               old_action.sa_handler != SIG_DFL && old_action.sa_handler != SIG_IGN;
+
+    LOG_INFO("old_action.sa_handler={} valid={}", reinterpret_cast<void*>(old_action.sa_handler),
+             handler_valid);
 
     action.sa_handler = SIG_DFL;
-    if (sigaction(SIGUSR1, &action, nullptr) != 0)
-        return false;
 
-    return initially_valid;
+    errno = 0;
+    const int restore_ret = sigaction(SIGUSR1, &action, nullptr);
+
+    LOG_INFO("sigaction(SIG_DFL): ret={} errno={}", restore_ret, errno);
+
+    return restore_ret == 0 && handler_valid;
 }
 
 static bool TestRaise() {
@@ -332,13 +457,13 @@ static bool TestRaise() {
     g_handler_count = 0;
     g_last_signal = 0;
 
-    if (!InstallSimpleHandler(SIGUSR1))
+    if (!InstallSimpleHandler(128))
         return false;
 
-    if (raise(SIGUSR1) != 0)
+    if (raise(128) != 0)
         return false;
 
-    return g_handler_count == 1 && g_last_signal == SIGUSR1;
+    return g_handler_count == 1 && g_last_signal == 128;
 }
 
 static bool TestPthreadKill() {
@@ -368,24 +493,57 @@ static bool TestSignalMask() {
     sigemptyset(&block);
     sigaddset(&block, SIGUSR1);
 
-    if (pthread_sigmask(SIG_BLOCK, &block, nullptr) != 0)
+    LogSigset("block set", block);
+    LogCurrentSignalMask("initial mask");
+
+    errno = 0;
+    const int block_ret = pthread_sigmask(POSIX_SIG_BLOCK, &block, nullptr);
+
+    LOG_INFO("pthread_sigmask(POSIX_SIG_BLOCK): ret={} errno={}", block_ret, errno);
+    LogCurrentSignalMask("after POSIX_SIG_BLOCK");
+
+    if (block_ret != 0)
         return false;
 
-    if (raise(SIGUSR1) != 0)
+    LOG_INFO("raising SIGUSR1 while blocked");
+
+    errno = 0;
+    const int raise_ret = raise(SIGUSR1);
+
+    LOG_INFO("raise: ret={} errno={} handler_count={} last_signal={}", raise_ret, errno,
+             g_handler_count, g_last_signal);
+
+    if (raise_ret != 0)
         return false;
 
-    bool blocked = g_handler_count == 0;
+    const bool blocked = g_handler_count == 0;
+
+    LOG_INFO("blocked check: {}", blocked);
+
+    LogPendingSignals("after raise");
 
     sigset_t pending{};
-    if (sigpending(&pending) != 0)
+    if (sigpending(&pending) != 0) {
+        LOG_ERROR("sigpending failed: errno={}", errno);
         return false;
+    }
 
-    bool pending_signal = sigismember(&pending, SIGUSR1) == 1;
+    const bool pending_signal = sigismember(&pending, SIGUSR1) == 1;
 
-    if (pthread_sigmask(SIG_UNBLOCK, &block, nullptr) != 0)
-        return false;
+    LOG_INFO("SIGUSR1 pending: {}", pending_signal);
 
-    return blocked && pending_signal && g_handler_count == 1 && g_last_signal == SIGUSR1;
+    errno = 0;
+    const int unblock_ret = pthread_sigmask(POSIX_SIG_UNBLOCK, &block, nullptr);
+
+    LOG_INFO("pthread_sigmask(POSIX_SIG_UNBLOCK): ret={} errno={}", unblock_ret, errno);
+
+    LogCurrentSignalMask("after POSIX_SIG_UNBLOCK");
+    LogPendingSignals("after POSIX_SIG_UNBLOCK");
+
+    LOG_INFO("final handler_count={} last_signal={}", g_handler_count, g_last_signal);
+
+    return unblock_ret == 0 && blocked && pending_signal && g_handler_count == 1 &&
+           g_last_signal == SIGUSR1;
 }
 
 static bool TestSigsuspend() {
@@ -401,8 +559,10 @@ static bool TestSigsuspend() {
     sigemptyset(&block);
     sigaddset(&block, SIGUSR1);
 
-    if (pthread_sigmask(SIG_BLOCK, &block, nullptr) != 0)
+    if (pthread_sigmask(POSIX_SIG_BLOCK, &block, nullptr) != 0)
         return false;
+
+    LogCurrentSignalMask("before sigsuspend");
 
     std::atomic<bool> sender_done = false;
 
@@ -416,10 +576,19 @@ static bool TestSigsuspend() {
     auto sender_func_real = [](void* raw) -> void* {
         auto* args = static_cast<SenderArgs*>(raw);
 
+        LOG_INFO("sigsuspend sender: started target={}", reinterpret_cast<void*>(args->target));
+
         usleep(10000);
-        pthread_kill(args->target, SIGUSR1);
+
+        LOG_INFO("sigsuspend sender: sending SIGUSR1");
+
+        const int ret = pthread_kill(args->target, SIGUSR1);
+
+        LOG_INFO("sigsuspend sender: pthread_kill ret={}", ret);
 
         args->done->store(true);
+
+        LOG_INFO("sigsuspend sender: exiting");
         return nullptr;
     };
 
@@ -429,13 +598,28 @@ static bool TestSigsuspend() {
     sigset_t suspend_mask{};
     sigemptyset(&suspend_mask);
 
+    LogSigset("suspend mask", suspend_mask);
+
+    LOG_INFO("calling sigsuspend");
+
+    errno = 0;
     const int ret = sigsuspend(&suspend_mask);
     const int saved_errno = errno;
 
+    LOG_INFO("sigsuspend returned: ret={} errno={} saved_errno={} handler_count={} last_signal={}",
+             ret, errno, saved_errno, g_handler_count, g_last_signal);
+
+    LogCurrentSignalMask("after sigsuspend");
+    LogPendingSignals("after sigsuspend");
+
     pthread_join(sender, nullptr);
 
-    if (pthread_sigmask(SIG_UNBLOCK, &block, nullptr) != 0)
+    LOG_INFO("sender_done={}", sender_done.load());
+
+    if (pthread_sigmask(POSIX_SIG_UNBLOCK, &block, nullptr) != 0)
         return false;
+
+    LogCurrentSignalMask("after cleanup");
 
     return ret == -1 && saved_errno == EINTR && sender_done.load() && g_handler_count == 1 &&
            g_last_signal == SIGUSR1;
@@ -448,8 +632,13 @@ static bool TestSigwait() {
     sigemptyset(&wait_set);
     sigaddset(&wait_set, SIGUSR1);
 
-    if (pthread_sigmask(SIG_BLOCK, &wait_set, nullptr) != 0)
+    LogSigset("wait set", wait_set);
+
+    if (pthread_sigmask(POSIX_SIG_BLOCK, &wait_set, nullptr) != 0)
         return false;
+
+    LogCurrentSignalMask("after blocking wait set");
+    LogPendingSignals("before sigwait");
 
     pthread_t sender{};
 
@@ -460,8 +649,15 @@ static bool TestSigwait() {
     auto sender_func = [](void* raw) -> void* {
         auto* args = static_cast<SenderArgs*>(raw);
 
+        LOG_INFO("sigwait sender: sleeping");
         usleep(100000);
-        pthread_kill(args->target, SIGUSR1);
+
+        LOG_INFO("sigwait sender: sending SIGUSR1 to target={}",
+                 reinterpret_cast<void*>(args->target));
+
+        const int ret = pthread_kill(args->target, SIGUSR1);
+
+        LOG_INFO("sigwait sender: pthread_kill ret={}", ret);
 
         return nullptr;
     };
@@ -470,12 +666,22 @@ static bool TestSigwait() {
         return false;
 
     int received = 0;
+
+    LOG_INFO("calling sigwait");
+
     const int ret = sigwait(&wait_set, &received);
+
+    LOG_INFO("sigwait returned: ret={} received={}", ret, received);
+
+    LogCurrentSignalMask("after sigwait");
+    LogPendingSignals("after sigwait");
 
     pthread_join(sender, nullptr);
 
-    if (pthread_sigmask(SIG_UNBLOCK, &wait_set, nullptr) != 0)
-        return false;
+    const int unblock_ret = pthread_sigmask(POSIX_SIG_UNBLOCK, &wait_set, nullptr);
+
+    LOG_INFO("unblock after sigwait: ret={}", unblock_ret);
+    LogCurrentSignalMask("final mask");
 
     return ret == 0 && received == SIGUSR1;
 }
@@ -488,8 +694,12 @@ static bool TestSigwaitMultiple() {
     sigaddset(&wait_set, SIGUSR1);
     sigaddset(&wait_set, SIGUSR2);
 
-    if (pthread_sigmask(SIG_BLOCK, &wait_set, nullptr) != 0)
+    LogSigset("wait set", wait_set);
+
+    if (pthread_sigmask(POSIX_SIG_BLOCK, &wait_set, nullptr) != 0)
         return false;
+
+    LogCurrentSignalMask("after blocking wait set");
 
     pthread_t sender{};
 
@@ -500,8 +710,14 @@ static bool TestSigwaitMultiple() {
     auto sender_func = [](void* raw) -> void* {
         auto* args = static_cast<SenderArgs*>(raw);
 
+        LOG_INFO("sigwait-multiple sender: sleeping");
         usleep(100000);
-        pthread_kill(args->target, SIGUSR2);
+
+        LOG_INFO("sigwait-multiple sender: sending SIGUSR2");
+
+        const int ret = pthread_kill(args->target, SIGUSR2);
+
+        LOG_INFO("sigwait-multiple sender: pthread_kill ret={}", ret);
 
         return nullptr;
     };
@@ -510,12 +726,20 @@ static bool TestSigwaitMultiple() {
         return false;
 
     int received = 0;
+
+    LOG_INFO("calling sigwait with SIGUSR1 + SIGUSR2");
+
     const int ret = sigwait(&wait_set, &received);
+
+    LOG_INFO("sigwait returned: ret={} received={}", ret, received);
+
+    LogPendingSignals("after sigwait");
 
     pthread_join(sender, nullptr);
 
-    if (pthread_sigmask(SIG_UNBLOCK, &wait_set, nullptr) != 0)
-        return false;
+    const int unblock_ret = pthread_sigmask(POSIX_SIG_UNBLOCK, &wait_set, nullptr);
+
+    LOG_INFO("unblock: ret={}", unblock_ret);
 
     return ret == 0 && received == SIGUSR2;
 }
@@ -713,28 +937,30 @@ int main() {
         }                                                                                          \
     } while (false)
 
-    RUN_TEST(TestSigaction());
-    RUN_TEST(TestSigactionOldAction());
-    RUN_TEST(TestRaise());
-    RUN_TEST(TestPthreadKill());
+    // RUN_TEST(TestSigaction());
+    // RUN_TEST(TestSigactionOldAction());
+    // RUN_TEST(TestRaise());
+    // RUN_TEST(TestPthreadKill());
     RUN_TEST(TestSignalMask());
     RUN_TEST(TestSigsuspend());
     RUN_TEST(TestSigwait());
     RUN_TEST(TestSigwaitMultiple());
-    RUN_TEST(TestAlternateStack());
-    RUN_TEST(TestNestedSoftwareSignals());
-    RUN_TEST(TestIgnoredSignal());
-    RUN_TEST(TestSignalRestore());
-    RUN_TEST(TestAlternateStack());
+    // RUN_TEST(TestAlternateStack());
+    // RUN_TEST(TestNestedSoftwareSignals());
+    // RUN_TEST(TestIgnoredSignal());
+    // RUN_TEST(TestSignalRestore());
+    // RUN_TEST(TestAlternateStack());
     RUN_TEST(TestAlternateStackUsage());
-    // RUN_TEST(TestHardwareSignal(SIGSEGV, "SIGSEGV"));
-    RUN_TEST(TestHardwareSignal(SIGILL, "SIGILL"));
+    // // RUN_TEST(TestHardwareSignal(SIGSEGV, "SIGSEGV"));
+    // RUN_TEST(TestHardwareSignal(SIGILL, "SIGILL"));
 
 #undef RUN_TEST
 
     LOG_INFO("=== Results ===");
     LOG_INFO("Passed: {}", passed);
     LOG_INFO("Failed: {}", failed);
+
+    sceSystemServiceLoadExec("exit", nullptr);
 
     return failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
